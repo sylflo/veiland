@@ -7,7 +7,7 @@
 # The stress test plugin is not built or packaged.
 
 Name:           veiland
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Wayland screen locker with process-isolated GPU plugins
 
@@ -226,6 +226,17 @@ sed -i 's|docs/examples/assets/|%{_datadir}/veiland/|' \
 %{_datadir}/veiland/examples/
 
 %changelog
+* Sat Nov 28 2026 sylflo <veiland@sylvain-chateau.com> - 0.5.0-1
+- Fix veiland-wallpaper keeping the GPU fully busy while locked: with
+  blur on, it redrew its image at the screen's refresh rate. Static
+  plugins (wallpaper, vignette) now draw once and then stay idle until
+  the screen size changes.
+- For Rust plugin authors: FramePacer::on_demand() now really idles. It
+  draws the first frame, then only after pacer.mark_dirty(). Plugins
+  that relied on being redrawn every frame must now call mark_dirty().
+  resize_or_keep() returns true when it reallocated, and next_timeout()
+  wakes a plugin on a timer. Python plugins are unaffected.
+
 * Sat Nov 14 2026 sylflo <veiland@sylvain-chateau.com> - 0.4.0-1
 - Add opt-in fingerprint unlock ([fingerprint] enabled = true): a second
   PAM service, veiland-fingerprint, runs pam_fprintd alongside the

@@ -1,3 +1,17 @@
+veiland (0.5.0-1) unstable; urgency=medium
+
+  * Fix veiland-wallpaper keeping the GPU fully busy while locked: with
+    blur on, it redrew its image at the screen's refresh rate. Static
+    plugins (wallpaper, vignette) now draw once and then stay idle until
+    the screen size changes.
+  * For Rust plugin authors: FramePacer::on_demand() now really idles. It
+    draws the first frame, then only after pacer.mark_dirty(). Plugins
+    that relied on being redrawn every frame must now call mark_dirty().
+    resize_or_keep() returns true when it reallocated, and next_timeout()
+    wakes a plugin on a timer. Python plugins are unaffected.
+
+ -- sylflo <veiland@sylvain-chateau.com>  Sat, 28 Nov 2026 12:00:00 +0000
+
 veiland (0.4.0-1) unstable; urgency=medium
 
   * Add opt-in fingerprint unlock ([fingerprint] enabled = true): a second
