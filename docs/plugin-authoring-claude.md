@@ -89,8 +89,11 @@ fn run() -> Result<(), PluginError> {
             Frame::Reconfigure(c) => {
                 // Host re-sent Configure (scale/region/time changed).
                 // Resize to the region if it changed; never panics, logs
-                // and keeps the old buffer on a transient failure.
-                dma.resize_or_keep(&gbm_egl, c.region_w, c.region_h, PLUGIN_NAME);
+                // and keeps the old buffer on a transient failure. true =
+                // reallocated: an on_demand() plugin must redraw then.
+                if dma.resize_or_keep(&gbm_egl, c.region_w, c.region_h, PLUGIN_NAME) {
+                    pacer.mark_dirty();
+                }
                 // ... update any state derived from the Configure ...
             }
             Frame::Shutdown => return Ok(()),
@@ -136,7 +139,7 @@ hand-roll the boilerplate:
 | Item | What it does |
 |---|---|
 | `conn.submit_frame(&dma, &gbm_egl)` | Build the `Buffer` message + pick sync path + send, in one call. The normal way to submit. |
-| `dma.resize_or_keep(&gbm_egl, w, h, name)` | The `Frame::Reconfigure` one-liner: resize if changed, log, never panic. |
+| `dma.resize_or_keep(&gbm_egl, w, h, name)` | The `Frame::Reconfigure` one-liner: resize if changed, log, never panic. Returns `true` if it reallocated. |
 | `veiland_plugin::load_config::<C>(name)` | Read `VEILAND_PLUGIN_CONFIG`, deserialize, fall back to `Default` on missing/invalid. |
 
 `Configure` is not exported by `veiland-plugin` — it's a `veiland-protocol`
@@ -156,7 +159,7 @@ conn.send_buffer_destroy(id: u32) -> Result<(), PluginError>
 
 // Convenience helpers (what real plugins use)
 veiland_plugin::load_config::<C: DeserializeOwned + Default>(name: &str) -> C
-dma.resize_or_keep(&GbmEgl, width: u32, height: u32, name: &str) // never returns/panics
+dma.resize_or_keep(&GbmEgl, width: u32, height: u32, name: &str) -> bool // true if it reallocated; never errors/panics
 
 // GbmEgl
 GbmEgl::new() -> Result<GbmEgl, PluginError>
@@ -173,8 +176,10 @@ dma.width()/height()/stride() -> u32,  dma.modifier() -> Modifier,  dma.format()
 
 // FramePacer
 FramePacer::self_paced() -> FramePacer   // animated plugins
-FramePacer::on_demand()  -> FramePacer   // mostly-static plugins
+FramePacer::on_demand()  -> FramePacer   // mostly-static: first frame, then only after mark_dirty()
 pacer.next(&mut Connection) -> Result<Frame, PluginError>
+pacer.next_timeout(&mut Connection, Option<Duration>) -> Result<Option<Frame>, PluginError> // Ok(None) = timed out
+pacer.mark_dirty() // on_demand: request a redraw
 pacer.submitted()  // call after every send_buffer
 
 // SyncFence
@@ -203,9 +208,12 @@ fence.as_fd() -> BorrowedFd
      BufferReleased (after the first FrameDone), so your animation runs
      at the compositor's repaint rate. Use for particles, gradients,
      anything moving.
-   - `on_demand()` — you're mostly static. Renders only when the host
-     asks (FrameDone). Use for a wallpaper or a static overlay. No
-     wasted redraws.
+   - `on_demand()` — you're mostly static. Draws the first frame, then
+     idles until you call `pacer.mark_dirty()` (when `resize_or_keep`
+     returns `true`, or your data changed). Use for a wallpaper or a
+     static overlay. For a timed refresh, call
+     `pacer.next_timeout(&mut conn, Some(interval))`: `Ok(None)` means
+     the interval passed.
 
 4. **Premultiply alpha for any transparency.** The host composites under
    `glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA)`. A transparent plugin MUST
@@ -301,8 +309,10 @@ Notes that trip people up:
   allocation failure keeps the current buffer instead of crashing — it
   never returns an error or panics. You don't rebuild anything by hand:
   `submit_frame` reads the buffer's current fd/stride/modifier fresh each
-  frame. (The lower-level `dma.resize_to(...) -> Result<bool, _>` still
-  exists if you want to react to the reallocation yourself.)
+  frame. It returns `true` when it reallocated; with `on_demand()`, call
+  `pacer.mark_dirty()` then. (The lower-level
+  `dma.resize_to(...) -> Result<bool, _>` still exists if you want to
+  handle the error yourself.)
 
 ## Config from the user
 

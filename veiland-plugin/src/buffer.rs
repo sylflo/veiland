@@ -228,21 +228,36 @@ impl DmaBuffer {
     /// every plugin's `Frame::Reconfigure` arm: log on success, ignore
     /// `Ok(false)` (size unchanged), log-and-keep on error. Never propagates
     /// an error — a transient allocation failure must not take down the locker.
-    pub fn resize_or_keep(&mut self, gbm_egl: &GbmEgl, width: u32, height: u32, plugin_name: &str) {
+    ///
+    /// Returns `true` when it reallocated. The new buffer starts blank, so an
+    /// on-demand plugin should `pacer.mark_dirty()` then.
+    pub fn resize_or_keep(
+        &mut self,
+        gbm_egl: &GbmEgl,
+        width: u32,
+        height: u32,
+        plugin_name: &str,
+    ) -> bool {
         match self.resize_to(gbm_egl, width, height) {
-            Ok(true) => eprintln!(
-                "veiland-{}: reallocated to {}x{}, stride={}",
-                plugin_name,
-                self.width(),
-                self.height(),
-                self.stride(),
-            ),
-            Ok(false) => {}
-            Err(e) => eprintln!(
-                "veiland-{}: reallocation to {}x{} failed: {} — \
-                 keeping current buffer",
-                plugin_name, width, height, e
-            ),
+            Ok(true) => {
+                eprintln!(
+                    "veiland-{}: reallocated to {}x{}, stride={}",
+                    plugin_name,
+                    self.width(),
+                    self.height(),
+                    self.stride(),
+                );
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                eprintln!(
+                    "veiland-{}: reallocation to {}x{} failed: {} — \
+                     keeping current buffer",
+                    plugin_name, width, height, e
+                );
+                false
+            }
         }
     }
 

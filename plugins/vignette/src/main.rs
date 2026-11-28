@@ -259,8 +259,9 @@ fn run() -> Result<(), PluginError> {
 
     let mut state = State { config };
 
-    // On-demand: the vignette is static — it redraws only when the host
-    // asks (FrameDone). FramePacer owns the deferral state machine.
+    // On-demand: the vignette is static, so it draws the first frame and
+    // then idles. Its Reconfigure arm keeps the initial buffer size, so
+    // nothing marks it dirty again.
     let mut pacer = FramePacer::on_demand();
     loop {
         match pacer.next(&mut conn)? {

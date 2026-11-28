@@ -34,7 +34,10 @@ order of complexity:
   and fence-aware frame submission via `Connection::submit_frame`.
 - [`plugins/vignette`](../plugins/vignette/src/main.rs) — the same
   shape for a static effect: `FramePacer::on_demand()` instead of
-  self-paced, re-rendering only when the host asks.
+  self-paced. It draws the first frame, then idles until
+  `pacer.mark_dirty()`. For a timed refresh (a clock, a sensor), call
+  `pacer.next_timeout(&mut conn, Some(interval))`, which returns
+  `Ok(None)` when the interval passes with no host message.
 
 For text, the `veiland-text` crate (`Label` + `FontContext`) provides
 cosmic-text-backed glyph rendering on top of the same lifecycle; the core
@@ -193,9 +196,11 @@ When the surface is resized, reallocate your dmabuf to the new size with
 text goes soft. `resize_or_keep` reallocates only when the size changed,
 logs it, and keeps the current buffer on a transient failure — it never
 returns an error or panics, and you don't rebuild anything by hand
-(`submit_frame` reads the buffer's fields fresh each frame). Reach for the
-lower-level `DmaBuffer::resize_to(&gbm_egl, w, h) -> Result<bool, _>` only
-if you want to react to the reallocation yourself.
+(`submit_frame` reads the buffer's fields fresh each frame). It returns
+`true` when it reallocated; an `on_demand()` plugin calls
+`pacer.mark_dirty()` then, since the new buffer starts blank. Reach for
+the lower-level `DmaBuffer::resize_to(&gbm_egl, w, h) -> Result<bool, _>`
+only if you want to handle the error yourself.
 
 See the core's password-placeholder path in
 [`veiland-core/src/renderer.rs`](../veiland-core/src/renderer.rs) for a
@@ -267,9 +272,11 @@ uniforms and `gl_FragCoord` (or a `v_uv` varying).
 The pattern is one full-buffer quad in the vertex shader plus a
 fragment shader that does the per-pixel maths. Uniforms come from
 the plugin's `[plugin.config]` table, plumbed via
-`VEILAND_PLUGIN_CONFIG` and parsed with serde. Re-render every
-`FrameDone` for protocol correctness even if the output is static;
-the host's per-frame cost is dominated by other work.
+`VEILAND_PLUGIN_CONFIG` and parsed with serde. A static effect uses
+`FramePacer::on_demand()`: it renders once and costs nothing per frame
+until `pacer.mark_dirty()`. Answer every `Frame::Render` by drawing,
+submitting and calling `pacer.submitted()`; a `Render` you don't submit
+comes straight back.
 
 A few non-obvious points:
 

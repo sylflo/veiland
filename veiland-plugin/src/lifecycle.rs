@@ -38,6 +38,8 @@
 //! }
 //! ```
 
+use std::time::{Duration, Instant};
+
 use veiland_protocol::{Buffer, Configure, ServerMessage};
 
 use crate::buffer::DmaBuffer;
@@ -94,59 +96,62 @@ impl Connection {
 #[derive(Debug)]
 pub enum Frame {
     /// Render a new frame now and submit a buffer, then call
-    /// [`FramePacer::submitted`]. The pacer has accounted for the
-    /// FrameDone/BufferReleased handshake; the caller only has to draw.
+    /// [`FramePacer::submitted`]. A `Render` you don't submit comes straight
+    /// back: the gates stay open until `submitted` closes them.
     Render,
-    /// The host re-sent `Configure` mid-stream (scale or region changed).
-    /// The caller should update its state (e.g. `scale`); no render is forced
-    /// this turn — the next `Render` will pick up the new state.
+    /// The host re-sent `Configure`: a resize, a scale change, or the 30 s
+    /// time tick (same size, new time). Any buffer in flight has been
+    /// released, so reallocating here is safe. An on-demand pacer redraws
+    /// only if you call [`FramePacer::mark_dirty`] (e.g. when
+    /// `resize_or_keep` returns `true`).
     Reconfigure(Configure),
     /// The host asked the plugin to exit (or disconnected). The caller should
     /// return from its loop cleanly.
     Shutdown,
 }
 
-/// Which cadence a [`FramePacer`] drives. The two modes capture the two
-/// patterns the plugins actually use; they differ only in what happens when
-/// the host releases a buffer.
+/// Which cadence a [`FramePacer`] drives. The modes differ only in whether
+/// a submitted frame re-arms the dirty gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// Animated plugins (particles, sakura): redraw continuously. As soon as
-    /// the host releases our buffer, render the next frame — the compositor's
-    /// repaint rate ends up driving the animation. Gated on the first
-    /// FrameDone so we don't draw before the loop is opened.
+    /// Animated plugins (particles, sakura): every frame the host grants is
+    /// rendered, so the compositor's repaint rate drives the animation.
     SelfPaced,
-    /// Mostly-static plugins (clock, wallpaper, label, vignette): redraw only
-    /// when the host asks (FrameDone). If a FrameDone arrives while a buffer
-    /// is still in flight, the request is remembered and serviced when the
-    /// buffer is released. No continuous redraw.
+    /// Mostly-static plugins (wallpaper, vignette): the first frame, then
+    /// only after [`FramePacer::mark_dirty`]. Idle in between.
     OnDemand,
 }
 
-/// Encapsulates the FrameDone/BufferReleased pacing state machine the plugins
-/// share — the part that was easy to get subtly wrong when copy-pasted. The
-/// caller drives it; it just hands back actionable [`Frame`] outcomes:
+/// The FrameDone/BufferReleased pacing state machine the plugins share. A
+/// frame renders only when three gates are open (the same model as the
+/// Python SDK's pacer):
+///
+/// - **released**: the host released the buffer we last sent (or none is in
+///   flight). Never draw into a buffer the host may still sample.
+/// - **cue**: the host sent `FrameDone` since our last submit (it may land
+///   before or after the matching `BufferReleased`).
+/// - **dirty**: the content wants a repaint. Always re-armed for
+///   self-paced; set by [`mark_dirty`](Self::mark_dirty) for on-demand.
 ///
 /// ```ignore
-/// let mut pacer = FramePacer::self_paced(); // or ::on_demand()
+/// let mut pacer = FramePacer::on_demand(); // or ::self_paced()
 /// loop {
 ///     match pacer.next(&mut conn)? {
 ///         Frame::Render => { /* draw + submit */ pacer.submitted(); }
-///         Frame::Reconfigure(c) => { /* update scale */ }
+///         Frame::Reconfigure(c) => {
+///             if dma.resize_or_keep(&gbm_egl, c.region_w, c.region_h, NAME) {
+///                 pacer.mark_dirty();
+///             }
+///         }
 ///         Frame::Shutdown => break,
 ///     }
 /// }
 /// ```
 pub struct FramePacer {
     mode: Mode,
-    /// True once the host has released our last buffer (or we've never sent
-    /// one). Gate: don't render again until the previous buffer is released.
-    buffer_released: bool,
-    /// `SelfPaced`: set once the first FrameDone has arrived, after which a
-    /// BufferReleased triggers the next render. `OnDemand`: set when a
-    /// FrameDone arrives while a buffer is still in flight, so the deferred
-    /// render fires on the next BufferReleased. Same bool, two readings.
-    frame_pending: bool,
+    released: bool,
+    have_cue: bool,
+    dirty: bool,
 }
 
 impl Default for FramePacer {
@@ -156,85 +161,122 @@ impl Default for FramePacer {
 }
 
 impl FramePacer {
-    /// Continuous-redraw pacing for animated plugins. Renders again every time
-    /// the host releases a buffer (after the first FrameDone), so the loop
-    /// runs at the compositor's repaint rate.
+    /// Continuous-redraw pacing for animated plugins: renders every frame the
+    /// host grants, so the loop runs at the compositor's repaint rate.
     pub fn self_paced() -> Self {
-        Self {
-            mode: Mode::SelfPaced,
-            buffer_released: true,
-            frame_pending: false,
-        }
+        Self::new(Mode::SelfPaced)
     }
 
-    /// Event-driven pacing for mostly-static plugins. Renders only on
-    /// FrameDone (deferring to the next BufferReleased if a buffer is still in
-    /// flight); does not redraw on its own.
+    /// Event-driven pacing for mostly-static plugins: renders the first
+    /// frame, then only after [`mark_dirty`](Self::mark_dirty). In between
+    /// the plugin sends nothing and the host keeps showing its last buffer.
+    /// Use [`next_timeout`](Self::next_timeout) for a timed refresh.
     pub fn on_demand() -> Self {
+        Self::new(Mode::OnDemand)
+    }
+
+    fn new(mode: Mode) -> Self {
+        // Nothing in flight, no cue yet, and the first frame always draws.
         Self {
-            mode: Mode::OnDemand,
-            buffer_released: true,
-            frame_pending: false,
+            mode,
+            released: true,
+            have_cue: false,
+            dirty: true,
         }
     }
 
-    /// Block for the next host event and translate it into a [`Frame`]
-    /// outcome, advancing the pacing state machine.
-    ///
-    /// Returns:
-    /// - [`Frame::Render`] when the caller should draw+submit a frame. The
-    ///   caller MUST call [`submitted`](Self::submitted) after sending the
-    ///   buffer, so the pacer knows a buffer is in flight again.
-    /// - [`Frame::Reconfigure`] on a mid-stream Configure.
-    /// - [`Frame::Shutdown`] on Shutdown or a clean disconnect.
-    ///
-    /// Events that don't map to a caller action (e.g. a FrameDone while a
-    /// buffer is still in flight) are absorbed internally and `next` blocks
-    /// again, so the caller only ever sees actionable outcomes.
+    /// Request a repaint on the next frame the host grants. On-demand plugins
+    /// call this when what they draw changed; a no-op for self-paced.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Block for the next actionable outcome: [`next_timeout`](Self::next_timeout)
+    /// with no timeout.
     pub fn next(&mut self, conn: &mut Connection) -> Result<Frame, PluginError> {
         loop {
-            let event = match conn.recv_event() {
-                Ok(e) => e,
-                Err(PluginError::Disconnected) => return Ok(Frame::Shutdown),
-                Err(e) => return Err(e),
-            };
-            match event {
-                ServerMessage::Configure(c) => return Ok(Frame::Reconfigure(c)),
-                ServerMessage::FrameDone => {
-                    if self.buffer_released {
-                        // Free to draw now. In SelfPaced this also records that
-                        // the loop has been opened (so future BufferReleased
-                        // self-paces); the flag is harmless in OnDemand since
-                        // it's only consulted while a buffer is in flight.
-                        self.frame_pending = self.mode == Mode::SelfPaced;
-                        return Ok(Frame::Render);
-                    }
-                    // Buffer in flight: defer the request to the next release.
-                    self.frame_pending = true;
-                }
-                ServerMessage::BufferReleased(_) => {
-                    self.buffer_released = true;
-                    // Both modes: render now iff a frame is "pending". For
-                    // SelfPaced `frame_pending` is latched true after the first
-                    // FrameDone (continuous); for OnDemand it's true only when
-                    // a FrameDone was deferred.
-                    if self.frame_pending {
-                        if self.mode == Mode::OnDemand {
-                            self.frame_pending = false;
-                        }
-                        return Ok(Frame::Render);
-                    }
-                }
-                ServerMessage::Shutdown => return Ok(Frame::Shutdown),
+            if let Some(frame) = self.next_timeout(conn, None)? {
+                return Ok(frame);
             }
         }
     }
 
-    /// Tell the pacer a buffer was just submitted (one is now in flight), so
-    /// it won't issue another [`Frame::Render`] until the host releases it.
+    /// Like [`next`](Self::next), but returns `Ok(None)` once `timeout` has
+    /// passed, so a plugin can refresh on a timer (re-read its data, then
+    /// [`mark_dirty`](Self::mark_dirty) if it changed). `None` waits forever.
+    /// The timeout bounds the whole call, not each host message.
+    ///
+    /// `FrameDone` and `BufferReleased` are absorbed. Returns:
+    /// - [`Frame::Render`] when all three gates are open; the caller MUST
+    ///   call [`submitted`](Self::submitted) after sending the buffer.
+    /// - [`Frame::Reconfigure`] on a mid-stream Configure, after draining
+    ///   the in-flight buffer's release.
+    /// - [`Frame::Shutdown`] on Shutdown or a clean disconnect.
+    pub fn next_timeout(
+        &mut self,
+        conn: &mut Connection,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Frame>, PluginError> {
+        // An overflowing deadline just means "wait forever".
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        loop {
+            // Check before blocking: a mark_dirty() since the last call can
+            // render straight away on a cue and release already banked.
+            if self.released && self.have_cue && self.dirty {
+                return Ok(Some(Frame::Render));
+            }
+            if let Some(deadline) = deadline
+                && !conn.wait_readable(deadline)?
+            {
+                return Ok(None);
+            }
+            match recv_or_eof(conn)? {
+                Some(ServerMessage::FrameDone) => self.have_cue = true,
+                Some(ServerMessage::BufferReleased(_)) => self.released = true,
+                Some(ServerMessage::Configure(c)) => {
+                    return self.drain_for_reconfigure(conn, c).map(Some);
+                }
+                Some(ServerMessage::Shutdown) | None => return Ok(Some(Frame::Shutdown)),
+            }
+        }
+    }
+
+    /// Tell the pacer a buffer was just submitted: it is in flight, the cue
+    /// is spent, and the content is clean (self-paced re-arms dirty at once).
     /// Call this immediately after `conn.submit_frame(...)`.
     pub fn submitted(&mut self) {
-        self.buffer_released = false;
+        self.released = false;
+        self.have_cue = false;
+        self.dirty = self.mode == Mode::SelfPaced;
+    }
+
+    /// A Configure arrived: wait out the in-flight buffer's release first, so
+    /// the caller can reallocate safely. Keeps a FrameDone seen meanwhile,
+    /// honours Shutdown, and lets a newer Configure supersede.
+    fn drain_for_reconfigure(
+        &mut self,
+        conn: &mut Connection,
+        cfg: Configure,
+    ) -> Result<Frame, PluginError> {
+        let mut latest = cfg;
+        while !self.released {
+            match recv_or_eof(conn)? {
+                Some(ServerMessage::BufferReleased(_)) => self.released = true,
+                Some(ServerMessage::FrameDone) => self.have_cue = true,
+                Some(ServerMessage::Configure(c)) => latest = c,
+                Some(ServerMessage::Shutdown) | None => return Ok(Frame::Shutdown),
+            }
+        }
+        Ok(Frame::Reconfigure(latest))
+    }
+}
+
+/// `recv_event` with a clean host disconnect mapped to `None`.
+fn recv_or_eof(conn: &mut Connection) -> Result<Option<ServerMessage>, PluginError> {
+    match conn.recv_event() {
+        Ok(msg) => Ok(Some(msg)),
+        Err(PluginError::Disconnected) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
