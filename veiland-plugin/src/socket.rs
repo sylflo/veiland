@@ -3,14 +3,17 @@
 //! `Connection`: the plugin-side wrapper over the seqpacket socket to the host.
 //! Owns the handshake, the tagged-message I/O, and the `SCM_RIGHTS` fd dance.
 
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 
 use std::{
     io::{IoSlice, IoSliceMut},
     os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
+    time::Instant,
 };
 
 use veiland_protocol::{
@@ -306,5 +309,22 @@ impl Connection {
         let payload = &buf[..bytes];
         let event = ServerMessage::decode(payload)?;
         Ok(event)
+    }
+
+    /// Block until a host message is readable or `deadline` passes; `false`
+    /// on timeout. A hangup counts as readable, so the next `recv_event`
+    /// sees the EOF. Retries EINTR. Used by `FramePacer::next_timeout`.
+    pub(crate) fn wait_readable(&self, deadline: Instant) -> Result<bool, PluginError> {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // A timeout too large for poll's i32 milliseconds just saturates.
+            let timeout = PollTimeout::try_from(left).unwrap_or(PollTimeout::MAX);
+            let mut fds = [PollFd::new(self.socket.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, timeout) {
+                Ok(n) => return Ok(n > 0),
+                Err(Errno::EINTR) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 }

@@ -6,9 +6,9 @@
 //! Reads `path = "..."` from `VEILAND_PLUGIN_CONFIG`, kicks off a
 //! worker thread that decodes the image via the `image` crate, and
 //! in parallel proceeds through the host handshake and first-frame
-//! path. Early frames render solid black; once the worker finishes,
-//! the main thread uploads the pixels to a GL texture and subsequent
-//! frames draw a textured full-buffer quad.
+//! path. The first frame renders solid black; once the worker finishes,
+//! the main thread uploads the pixels to a GL texture and redraws once.
+//! After that the plugin idles (on-demand) until a resize.
 //!
 //! On any failure to load the configured image (missing path, decode
 //! error, unsupported format) the plugin logs and falls back to
@@ -18,9 +18,14 @@
 
 use serde::Deserialize;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 use veiland_plugin::{Connection, DmaBuffer, Frame, FramePacer, GbmEgl, PluginError, gl as vgl};
 
 const PLUGIN_NAME: &str = "wallpaper";
+
+/// How often to check on the decode worker while it runs. Only polled
+/// until the image lands (or fails); after that the plugin idles.
+const DECODE_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct Config {
@@ -552,8 +557,7 @@ unsafe fn build_gpu_state(
 }
 
 /// Upload a decoded image to a fresh GL texture. Must be called with a
-/// current EGL context — call sites are inside the render loop, after
-/// `dma.bind_for_rendering()`.
+/// current EGL context (`GbmEgl::new` leaves one current for the process).
 unsafe fn upload_texture(img: &DecodedImage) -> gl::types::GLuint {
     unsafe {
         let mut tex: gl::types::GLuint = 0;
@@ -716,18 +720,29 @@ fn run() -> Result<(), PluginError> {
         })?;
     let mut decode_rx: Option<Receiver<Option<DecodedImage>>> = Some(decode_rx);
 
-    // On-demand: the wallpaper redraws only when the host asks (and once
-    // more when the worker thread's decode lands, via FrameDone). FramePacer
-    // owns the deferral state machine.
+    // On-demand: draw the first (black) frame, then redraw only when the
+    // decoded image lands or the buffer is reallocated. While the worker
+    // runs, wake every DECODE_POLL to check on it; after that, idle.
     let mut pacer = FramePacer::on_demand();
     loop {
-        match pacer.next(&mut conn)? {
+        if poll_decode(&mut decode_rx, &mut gpu) {
+            pacer.mark_dirty();
+        }
+        let timeout = decode_rx.as_ref().map(|_| DECODE_POLL);
+        let Some(frame) = pacer.next_timeout(&mut conn, timeout)? else {
+            continue; // timed out: loop back and check the worker
+        };
+        match frame {
             Frame::Render => {
-                render_and_send(&dma, &mut conn, &gbm_egl, &mut gpu, &mut decode_rx)?;
+                render_and_send(&dma, &mut conn, &gbm_egl, &mut gpu)?;
                 pacer.submitted();
             }
             Frame::Reconfigure(c) => {
-                dma.resize_or_keep(&gbm_egl, c.region_w, c.region_h, PLUGIN_NAME);
+                // A reallocated buffer starts blank and must be drawn; the
+                // 30 s time tick (same size) leaves the wallpaper idle.
+                if dma.resize_or_keep(&gbm_egl, c.region_w, c.region_h, PLUGIN_NAME) {
+                    pacer.mark_dirty();
+                }
                 // Refresh the cached aspect/edge on every reconfigure (not
                 // just the blur path below): the rounded-corner SDF reads
                 // them, and they must track the new dmabuf size even when
@@ -791,42 +806,47 @@ unsafe fn composite_uniforms(gpu: &GpuState) {
     }
 }
 
+/// Check the decode worker without blocking. Uploads the texture and
+/// returns true when the image just landed; drops the receiver once the
+/// worker has reported, so the main loop stops polling.
+fn poll_decode(decode_rx: &mut Option<Receiver<Option<DecodedImage>>>, gpu: &mut GpuState) -> bool {
+    let Some(rx) = decode_rx.as_ref() else {
+        return false;
+    };
+    match rx.try_recv() {
+        Ok(Some(img)) => {
+            gpu.tex = Some(unsafe { upload_texture(&img) });
+            *decode_rx = None;
+            true
+        }
+        Ok(None) => {
+            eprintln!(
+                "veiland-{}: decode worker reported failure; staying black",
+                PLUGIN_NAME
+            );
+            *decode_rx = None;
+            false
+        }
+        Err(TryRecvError::Disconnected) => {
+            eprintln!(
+                "veiland-{}: decode worker disconnected (likely panicked); \
+                 staying black",
+                PLUGIN_NAME
+            );
+            *decode_rx = None;
+            false
+        }
+        Err(TryRecvError::Empty) => false,
+    }
+}
+
 fn render_and_send(
     dma: &DmaBuffer,
     conn: &mut Connection,
     gbm_egl: &GbmEgl,
     gpu: &mut GpuState,
-    decode_rx: &mut Option<Receiver<Option<DecodedImage>>>,
 ) -> Result<(), PluginError> {
     dma.bind_for_rendering()?;
-
-    // Check the decode worker before drawing — a freshly-arrived
-    // texture renders on the same frame. The receiver is taken once
-    // the worker has reported (success or failure) so we stop polling.
-    if let Some(rx) = decode_rx.as_ref() {
-        match rx.try_recv() {
-            Ok(Some(img)) => {
-                gpu.tex = Some(unsafe { upload_texture(&img) });
-                *decode_rx = None;
-            }
-            Ok(None) => {
-                eprintln!(
-                    "veiland-{}: decode worker reported failure; staying black",
-                    PLUGIN_NAME
-                );
-                *decode_rx = None;
-            }
-            Err(TryRecvError::Disconnected) => {
-                eprintln!(
-                    "veiland-{}: decode worker disconnected (likely panicked); \
-                     staying black",
-                    PLUGIN_NAME
-                );
-                *decode_rx = None;
-            }
-            Err(TryRecvError::Empty) => {}
-        }
-    }
 
     unsafe {
         match (gpu.tex, gpu.fbos.as_ref()) {

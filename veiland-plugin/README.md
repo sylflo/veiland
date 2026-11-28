@@ -60,9 +60,9 @@ fn main() -> Result<(), PluginError> {
     };
     let mut dma = DmaBuffer::new(&gbm_egl, cfg.region_w, cfg.region_h)?;
 
-    // 4. Event loop. `on_demand()` redraws only when the host asks
-    //    (static content); `self_paced()` redraws continuously at the
-    //    compositor's repaint rate (animation).
+    // 4. Event loop. `self_paced()` redraws continuously at the
+    //    compositor's repaint rate (animation); `on_demand()` draws the
+    //    first frame, then only after `pacer.mark_dirty()` (static content).
     let mut pacer = FramePacer::on_demand();
     loop {
         match pacer.next(&mut conn)? {
@@ -73,7 +73,10 @@ fn main() -> Result<(), PluginError> {
                 pacer.submitted();
             }
             Frame::Reconfigure(c) => {
-                dma.resize_or_keep(&gbm_egl, c.region_w, c.region_h, PLUGIN_NAME);
+                // true = reallocated: the new buffer is blank, redraw it.
+                if dma.resize_or_keep(&gbm_egl, c.region_w, c.region_h, PLUGIN_NAME) {
+                    pacer.mark_dirty();
+                }
             }
             Frame::Shutdown => return Ok(()),
         }

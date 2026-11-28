@@ -7,7 +7,7 @@ description = "Helper library for writing veiland plugins: hides the socket danc
 publish = false
 
 [dependencies]
-nix = { version = "0.31", features = ["socket", "fs", "uio"] }
+nix = { version = "0.31", features = ["socket", "fs", "uio", "poll"] }
 gbm = "0.18"
 khronos-egl = { version = "6", features = ["static"] }
 gl = "0.14"
